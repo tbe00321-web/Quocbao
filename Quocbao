@@ -1,0 +1,107 @@
+-- @huy.b013
+
+hookfunction(require(game:GetService("ReplicatedStorage").Effect.Container.Death), function()
+    -- empty block
+end)
+hookfunction(require(game:GetService("ReplicatedStorage").Effect.Container.Respawn), function()
+    -- empty block
+end)
+if game.PlaceId == 2753915549 then
+    World1 = true
+elseif game.PlaceId == 4442272183 then
+    World2 = true
+elseif game.PlaceId == 7449423635 then
+    World3 = true
+end
+function MaterialMon()
+    if _G.SelectMaterial ~= "Radiactive Material" then
+        if _G.SelectMaterial ~= "Leather + Scrap Metal" then
+            if _G.SelectMaterial ~= "Magma Ore" then
+                if _G.SelectMaterial ~= "Fish Tail" then
+                    if _G.SelectMaterial == "Angel Wings" then
+                        MMon = "Royal Soldier"
+                        MPos = CFrame.new(-7759.45898, 5606.93652, -1862.70276, -0.866007447, 0, -0.500031412, 0, 1, 0, 0.500031412, 0, -0.866007447)
+                        SP = "SkyArea2"
+                    elseif _G.SelectMaterial == "Mystic Droplet" then
+                        MMon = "Water Fighter"
+                        MPos = CFrame.new(-3331.70459, 239.138336, -10553.3564, -0.29242146, 0, 0.95628953, 0, 1, 0, -0.95628953, 0, -0.29242146)
+                        SP = "ForgottenIsland"
+                  
+ Generate Script
+FIVEM: Quocbao
+
+Download All
+client
+fxmanifest
+-- @huy.b013
+
+-- Event handlers
+hookfunction(require(game:GetService("ReplicatedStorage").Effect.Container.Death), function()
+    -- empty block
+end)
+
+hookfunction(require(game:GetService("ReplicatedStorage").Effect.Container.Respawn), function()
+    -- empty block
+end)
+
+-- World detection
+if game.PlaceId == 2753915549 then
+    World1 = true
+elseif game.PlaceId == 4442272183 then
+    World2 = true
+elseif game.PlaceId == 7449423635 then
+    World3 = true
+end
+
+-- Material monster function
+function MaterialMon()
+    if _G.SelectMaterial ~= "Radiactive Material" then
+        if _G.SelectMaterial ~= "Leather + Scrap Metal" then
+            if _G.SelectMaterial ~= "Magma Ore" then
+                if _G.SelectMaterial ~= "Fish Tail" then
+                    if _G.SelectMaterial == "Angel Wings" then
+                        MMon = "Royal Soldier"
+                        MPos = CFrame.new(-7759.45898, 5606.93652, -1862.70276, -0.866007447, 0, -0.500031412, 0, 1, 0, 0.500031412, 0, -0.866007447)
+                        SP = "SkyArea2"
+                    elseif _G.SelectMaterial == "Mystic Droplet" then
+                        MMon = "Water Fighter"
+                        MPos = CFrame.new(-3331.70459, 239.138336, -10553.3564, -0.29242146, 0, 0.95628953, 0, 1, 0, -0.95628953, 0, -0.29242146)
+                        SP = "ForgottenIsland"
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- Register event
+RegisterNetEvent("Quocbao:MaterialMonster")
+AddEventHandler("Quocbao:MaterialMonster", function()
+    MaterialMon()
+end)
+
+-- Get player ped
+local PlayerPed = PlayerPedId()
+
+-- Get player coords
+local PlayerCoords = GetEntityCoords(PlayerPed)
+
+-- Check if player is in sky area
+if SP == "SkyArea2" then
+    if PlayerCoords.X > -8000 and PlayerCoords.X < -7000 then
+        if PlayerCoords.Z > 5000 and PlayerCoords.Z < 6000 then
+            -- Do something when player is in sky area
+        end
+    end
+end
+
+-- Check if player is in forgotten island
+if SP == "ForgottenIsland" then
+    if PlayerCoords.X > -3500 and PlayerCoords.X < -2500 then
+        if PlayerCoords.Z > 2000 and PlayerCoords.Z < 3000 then
+            -- Do something when player is in forgotten island
+        end
+    end
+end
+
+Note: This code should be placed in the `client.lua` file in your FiveM resource folder.
