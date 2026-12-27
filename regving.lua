@@ -2133,6 +2133,15 @@ local function setupXmas()
 
     local function report(text) status:Set(text) end
 
+    -- chay fn trong luc Kill Aura tam dung (khong de no cam lai vu khi giua hoi thoai)
+    local function quietly(fn, ...)
+        Settings.AuraPause = true
+        local results = table.pack(pcall(fn, ...))
+        Settings.AuraPause = false
+        if not results[1] then error(results[2], 0) end
+        return table.unpack(results, 2, results.n)
+    end
+
     local function compact(name) return (string.lower(name):gsub("[%s_]+", "")) end
 
     local function positionOf(object)
@@ -2819,7 +2828,7 @@ local function setupXmas()
         hum:UnequipTools()    -- cầm vũ khí thì bấm chuột thành đòn đánh
         if not openDialogue(npc, positionOf(npc)) then return false end
 
-        local clicked = false
+        local clicked, misses = false, 0
         for _ = 1, XMAS.npcSteps do
             local untilTime = os.clock() + 1
             repeat
@@ -2827,8 +2836,12 @@ local function setupXmas()
                 task.wait(0.1)
             until os.clock() >= untilTime
             if not active(myToken, "deliver") then break end
-            if not clickOption(before, XMAS.houseOptions, false, true) then break end
-            clicked = true
+            if clickOption(before, XMAS.houseOptions, false, true) then
+                clicked, misses = true, 0
+            else
+                misses = misses + 1
+                if misses >= 3 then break end
+            end
         end
         if clicked then talked[npc] = XMAS.npcTries end -- đã nói xong, không lặp lại
         return clicked
@@ -2876,6 +2889,22 @@ local function setupXmas()
         notify("Đã tạo báo cáo Noel (clipboard và regving_noel.txt)")
     end
 
+    -- giao xong: neu lo suoi chua dua len mai thi tu bay nguoc ra ong khoi
+    local function climbOut(myToken, chimney, landing)
+        task.wait(1) -- cho game dich chuyen neu lo suoi co tac dung
+        local root = getRoot()
+        if not root or not active(myToken, "deliver") then return end
+        if root.Position.Y - landing.Y > XMAS.minFall then return end -- da len tren
+        if (root.Position - landing).Magnitude > 100 then return end -- game da dua di cho khac
+        report("Đang bay ra khỏi ống khói")
+        if flyTo(myToken, "deliver", landing, 6, 3)
+            and flyTo(myToken, "deliver", chimney.drop, 10, 3) then
+            -- lech sang ben de khong roi lai vao ong
+            flyTo(myToken, "deliver", chimney.drop + Vector3.new(12, 0, 0), 5, 3)
+        end
+        release()
+    end
+
     local function deliverAt(myToken, chimney)
         -- bay lên trên miệng trước, rồi mới hạ đúng tâm
         if not flyTo(myToken, "deliver", chimney.drop, 60, XMAS.dropTolerance) then return "unreachable" end
@@ -2905,8 +2934,9 @@ local function setupXmas()
         local baseline = stone and redParts(landing, 60)
         local spot = findRing(landing)
         if cannon then
-            if not shootCannon(myToken, cannon, cannonPosition, landing) then
+            if not quietly(shootCannon, myToken, cannon, cannonPosition, landing) then
                 walkTo(myToken, findExit(landing) or landing)
+                climbOut(myToken, chimney, landing)
                 return "skip"
             end
             local _, dealer = findModel(XMAS.dealerWord, landing, 60)
@@ -2934,7 +2964,7 @@ local function setupXmas()
                 deadline = os.clock() + XMAS.houseTime
             elseif npc then
                 local tick = stone and function() dodge(myToken, landing, baseline) end or nil
-                if talkToNpc(myToken, npc, npcPosition, before, talked, tick) then
+                if quietly(talkToNpc, myToken, npc, npcPosition, before, talked, tick) then
                     acted, idle = true, 0
                 end
                 if spot then walkTo(myToken, spot) end -- về lại vòng giao quà
@@ -2963,6 +2993,7 @@ local function setupXmas()
         -- ra ngoài: đi vào lò sưởi (không thấy thì quay lại chỗ vừa rơi xuống)
         local exit = findExit(landing) or landing
         walkTo(myToken, exit)
+        climbOut(myToken, chimney, landing)
         return result or (acted and "sent" or "nointeract")
     end
 
@@ -3163,7 +3194,7 @@ local function setupXmas()
         end
         if enabled.summon and os.time() - lastSummon >= 600 and not findEnemy(XMAS.bossWord, false, XMAS.maxTravel) then
             lastSummon = os.time()
-            return summonKrampus(myToken)
+            return quietly(summonKrampus, myToken)
         end
         if enabled.boss then
             local boss = findEnemy(XMAS.bossWord, false, XMAS.maxTravel)
@@ -3175,7 +3206,7 @@ local function setupXmas()
         local delivering = enabled.claim or enabled.deliver
         if enabled.trade and (waiting > 0 or not delivering) and lastTrade ~= window30 then
             lastTrade = window30
-            if tradeStockings(myToken) then
+            if quietly(tradeStockings, myToken) then
                 nextBatch, claimed, waiting = 0, false, 0
                 lastClaimAttempt, retryAt = 0, 0
                 table.clear(tried)
@@ -3193,7 +3224,7 @@ local function setupXmas()
             -- không đứng bay tới NPC lặp vô hạn và vẫn cho phép phần giao quà chạy.
             if enabled.claim and not claimed and os.clock() - lastClaimAttempt >= CLAIM_RETRY_DELAY then
                 lastClaimAttempt = os.clock()
-                claimed = claimGifts(myToken)
+                claimed = quietly(claimGifts, myToken)
                 if claimed and not enabled.deliver then
                     endBatch("Đã nhận quà")
                     return
@@ -3277,6 +3308,7 @@ local function setupXmas()
         name = "NOEL FULL (không tiêu Stocking/Ornament)", value = false, flag = "XmasQuest",
         callback = function(value)
             for _, feature in ipairs(FULL_FEATURES) do enabled[feature] = value end
+            Settings.NoelAura = value
             refresh()
         end,
     })
@@ -3354,6 +3386,41 @@ miscTab:CreateButton({
         notify("Đã tạo báo cáo (clipboard/console)")
     end,
 })
+
+-- [11.9] QUAY TRAI TU XA
+-- Gia dinh (theo script cong khai, CHUA kiem chung trong game): CommF_:InvokeServer("Cousin", "Buy")
+-- quay trai o NPC Cousin, ton Beli; thoi gian cho do server kiem soat.
+;(function()
+    miscTab:CreateSection({ name = "Quay trái" })
+    local status = miscTab:CreateText({ name = "Quay trái", text = "Chưa quay" })
+    local auto, busy, run = false, false, 0
+
+    local function roll()
+        if busy then return end
+        busy = true
+        status:Set("Đang gửi lệnh quay...")
+        local ok, reply = pcall(invokeCommF, "Cousin", "Buy")
+        busy = false
+        status:Set((ok and "Game trả về: " or "Lỗi: ") .. tostring(reply))
+        print("[Regving] Quay trái: " .. tostring(reply))
+    end
+
+    miscTab:CreateButton({ name = "Quay trái ngay (tốn Beli)", callback = roll })
+    miscTab:CreateToggle({
+        name = "Tự quay trái (thử mỗi 5 phút, tốn Beli)",
+        value = false,
+        flag = "AutoGacha",
+        callback = function(value)
+            auto = value
+            run = run + 1
+            local myRun = run
+            while running and auto and run == myRun do
+                roll()
+                task.wait(300)
+            end
+        end,
+    })
+end)()
 
 -- [12] AUTO HAKI / KEN (chay ca khi khong farm)
 -- Gia dinh (CHUA kiem chung): Remotes.CommE:FireServer("Ken", true) bat Ken.
@@ -3486,7 +3553,8 @@ task.spawn(function()
         for mode, interval in pairs(ATTACK_INTERVAL) do
             if modeActive(mode) then delaySeconds = math.min(delaySeconds, interval) end
         end
-        local on = rangedOn or Settings.Hover or Settings.Raid or Settings.Seek
+        local on = (rangedOn or Settings.NoelAura or Settings.Hover or Settings.Raid or Settings.Seek)
+            and not Settings.AuraPause
         if on then
             local ok, err = pcall(rangedStep)
             if not ok and not rangedWarned then
@@ -3664,6 +3732,7 @@ end
 
 local function raidLoop(run)
     local island, clearSince, lastBuy, lastPress = 1, nil, 0, 0
+    local retreating = false -- mau thap: bay cao de hoi mau
     while running and run == raidRun do
         local root = getRoot()
         local first = root and raidIsland(1, root.Position)
@@ -3696,9 +3765,20 @@ local function raidLoop(run)
             end
             raidStatus:Set("Raid: đảo " .. island)
             if island >= 4 and folder then instantKill(folder, current) end
-            if target then
+            local _, hum = getRoot()
+            local ratio = hum and hum.Health / math.max(hum.MaxHealth, 1) or 1
+            -- duoi 35% thi rut, hoi tren 70% moi danh tiep
+            retreating = ratio < 0.35 or (retreating and ratio < 0.7)
+            if retreating then
+                clearSince = nil
+                holdCFrame = CFrame.new(current + Vector3.new(0, Settings.AirHeight + 120, 0))
+                raidStatus:Set("Raid: máu thấp, đang bay cao hồi máu")
+            elseif target then
                 clearSince = nil
                 holdCFrame = CFrame.new(target.Position + Vector3.new(0, Settings.AirHeight, 0))
+                if (target.Position - root.Position).Magnitude <= Settings.AirHeight + 15 then
+                    useNextSkill() -- theo "Select Skills" / "Auto Skill" o tab Misc
+                end
             else
                 holdCFrame = CFrame.new(current + Vector3.new(0, Settings.AirHeight + 20, 0))
                 clearSince = clearSince or os.clock()
@@ -3819,6 +3899,7 @@ local TIKI_DEALER = Vector3.new(-16927.451, 9.086, 433.864)
 local SEA_SIX = Vector3.new(-10000000, 31, 37016.25)
 
 local claimedBoat = nil -- thuyen da xac dinh la cua minh
+local claimedSeat = nil -- ghe minh da tung ngoi tren thuyen do (co the khong phai VehicleSeat)
 local buyNote = "" -- ket qua lan mua gan nhat
 
 -- model thuyen = con truc tiep cua Workspace.Boats chua part do
@@ -3840,12 +3921,19 @@ local function myBoatSeat()
 
     -- dang tu ngoi ghe lai thuyen nao thi dung thuyen do
     local sitting = hum and hum.SeatPart
-    if sitting and sitting:IsA("VehicleSeat") and boatOf(sitting) then
-        claimedBoat = boatOf(sitting)
-        return sitting, claimedBoat
+    local sittingBoat = sitting and boatOf(sitting)
+    if sittingBoat then
+        -- nhan ca Seat lan VehicleSeat, tru thuyen ghi ro chu la nguoi khac
+        local owner = sittingBoat:FindFirstChild("Owner")
+        local value = sittingBoat:GetAttribute("Owner")
+        if owner and owner:IsA("ValueBase") then value = owner.Value end
+        if value == nil or value == Plr or tostring(value) == Plr.Name or tostring(value) == tostring(Plr.UserId) then
+            claimedBoat, claimedSeat = sittingBoat, sitting
+            return sitting, claimedBoat
+        end
     end
     if claimedBoat and claimedBoat.Parent == boats then
-        local seat = seatOf(claimedBoat)
+        local seat = claimedSeat and claimedSeat:IsDescendantOf(claimedBoat) and claimedSeat or seatOf(claimedBoat)
         if seat then return seat, claimedBoat end
     end
     claimedBoat = nil
@@ -3889,19 +3977,31 @@ local function boatReport(reply)
         "Loai thuyen " .. boatName, "BuyBoat tra ve: " .. tostring(reply) }
     local root = getRoot()
     if root then table.insert(lines, "Vi tri " .. tostring(root.Position)) end
+    local _, hum = getRoot()
+    local sitting = hum and hum.SeatPart
+    table.insert(lines, "SeatPart: " .. (sitting and (sitting.ClassName .. " | " .. sitting:GetFullName()) or "nil"))
     local boats = Workspace:FindFirstChild("Boats")
     if not boats then table.insert(lines, "Khong co Workspace.Boats") end
     for _, boat in ipairs(boats and boats:GetChildren() or {}) do
-        if #lines > 60 then break end
+        if #lines > 300 then break end
         local owner = boat:FindFirstChild("Owner")
         local seat = seatOf(boat)
         table.insert(lines, string.format("%s | Owner=%s (%s) | attr=%s | ghe=%s", boat.Name,
             tostring(owner and owner:IsA("ValueBase") and owner.Value), owner and owner.ClassName or "khong",
             tostring(boat:GetAttribute("Owner")),
             seat and tostring(math.floor((seat.Position - TIKI_DEALER).Magnitude)) or "khong"))
+        for _, child in ipairs(boat:GetChildren()) do
+            table.insert(lines, "  " .. child.ClassName .. " " .. child.Name)
+        end
+        for _, part in ipairs(boat:GetDescendants()) do
+            if part:IsA("Seat") or part:IsA("VehicleSeat") or part.Name:lower():find("seat", 1, true) then
+                table.insert(lines, "  SEAT? " .. part.ClassName .. " " .. part:GetFullName())
+            end
+        end
     end
     local text = table.concat(lines, "\n")
     print("[Regving] Thuyen\n" .. text)
+    if type(writefile) == "function" then pcall(writefile, "regving_boat.txt", text) end
     if type(setclipboard) == "function" then pcall(setclipboard, text) end
 end
 
@@ -4203,6 +4303,14 @@ dragonToggles.sail = dragonTab:CreateToggle({
             local _, current = getRoot()
             if seat and current and current.SeatPart == seat then sailToDragon(token, seat) end
         end)
+    end,
+})
+
+dragonTab:CreateButton({
+    name = "Chẩn đoán thuyền (copy báo cáo)",
+    callback = function()
+        boatReport("bam nut chan doan")
+        notify("Đã tạo báo cáo thuyền (clipboard và regving_boat.txt)")
     end,
 })
 
