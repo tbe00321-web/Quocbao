@@ -1,0 +1,662 @@
+-- RegvingPvP_Delta.lua
+if getgenv().Regving_Loaded then
+    return
+end
+getgenv().Regving_Loaded = true
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local Config = {
+    Build = "unverified_current_build",
+    Enabled = {
+        SilentAim = true,
+        CameraLock = false,
+        Tai = true,
+        Prediction = true,
+        AutoCombo = false,
+        AutoBounty = false,
+        AutoM1 = false,
+        AmiBuddy = true,
+        ESP = true,
+        FOVCircle = true,
+        Tracers = true,
+        FPSBooster = false,
+    },
+    Aim = {
+        Priority = "Closest", -- "Closest" | "LowestHP"
+        FOV = 220,
+        PredictionFactor = 0.14, -- chưa hiệu chỉnh trên bản build này
+        CameraSmoothness = 0.25,
+    },
+    Tai = {
+        StickyTarget = true,
+        SnapStrength = 0.35,
+        MaxDistance = 550,
+        AutoFaceRoot = false,
+    },
+    Visuals = {
+        FOVColor = Color3.fromRGB(0, 220, 255),
+        FOVThickness = 1.5,
+        FOVNumSides = 64,
+        TracerColor = Color3.fromRGB(255, 80, 80),
+        TracerThickness = 1.5,
+        TracerOrigin = "Bottom", -- "Bottom" | "Center"
+    },
+    SilentAim = {
+        Mode = "SmartArgs", -- "SmartArgs" | "OriginToTarget"
+        MaxRange = 650,
+        RemoteFilterMode = "Whitelist", -- "All" | "Whitelist" (unset: cần điền remote sau RemoteSpy)
+        AllowedRemoteNames = {
+            -- unverified: thêm tên RemoteEvent/RemoteFunction sau khi log trên build hiện tại
+        },
+        ReplaceVectors = true,
+        ReplaceCFrames = true,
+    },
+    Buddy = {
+        ToolName = "Buddy Sword", -- unverified: xác minh tên Tool trên bản build hiện tại
+        AutoEquip = true,
+        EngageDistance = 45,
+        StickOffset = CFrame.new(0, 0, -4.5),
+        SkillDelay = 0.45,
+        Skills = { "Z", "X" },
+    },
+    Combat = {
+        ComboDelay = 0.35,
+        M1Delay = 0.18,
+        ComboOrder = { "Z", "X", "C", "V" },
+    },
+}
+
+local State = {
+    CurrentTarget = nil,
+    LockedTaiTarget = nil,
+    RunningCombo = false,
+    RunningBuddy = false,
+    LastM1 = 0,
+    FPSApplied = false,
+    HookInstalled = false,
+    FOVCircle = nil,
+    Drawings = {},
+    Tracers = {},
+    Connections = {},
+}
+
+local localPlayer = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+local function isValidCharacter(character)
+    if not character then
+        return false
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not root or not root.Parent then
+        return false
+    end
+    return humanoid.Health > 0
+end
+
+local function getBestTarget()
+    if not camera then
+        return nil
+    end
+
+    local bestPlayer = nil
+    local bestScore = math.huge
+    local center = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= localPlayer and isValidCharacter(player.Character) then
+            local char = player.Character
+            local root = char.HumanoidRootPart
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            if myRoot and (root.Position - myRoot.Position).Magnitude > Config.SilentAim.MaxRange then
+                continue
+            end
+
+            local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
+            if onScreen and screenPos.Z > 0 then
+                local dist2D = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                if dist2D <= Config.Aim.FOV then
+                    local score = (Config.Aim.Priority == "LowestHP") and humanoid.Health or dist2D
+                    if score < bestScore then
+                        bestScore = score
+                        bestPlayer = player
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPlayer
+end
+
+local function predictPosition(targetPlayer)
+    local char = targetPlayer and targetPlayer.Character
+    if not isValidCharacter(char) then
+        return nil
+    end
+
+    local root = char.HumanoidRootPart
+    local pos = root.Position
+    if not Config.Enabled.Prediction then
+        return pos
+    end
+
+    local vel = root.AssemblyLinearVelocity
+    if vel.Magnitude > 500 then
+        return pos
+    end
+    return pos + (vel * Config.Aim.PredictionFactor)
+end
+
+local function isRemoteAllowed(remoteObj)
+    if Config.SilentAim.RemoteFilterMode == "All" then
+        return true
+    end
+    local name = tostring(remoteObj)
+    return Config.SilentAim.AllowedRemoteNames[name] == true
+end
+
+local function rewriteSilentArgs(args, predicted)
+    local origin = (camera and camera.CFrame.Position) or predicted
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if myRoot then
+        origin = myRoot.Position
+    end
+
+    for i, v in ipairs(args) do
+        local t = typeof(v)
+        if t == "Vector3" and Config.SilentAim.ReplaceVectors then
+            if Config.SilentAim.Mode == "OriginToTarget" and v.Magnitude <= 1.5 then
+                args[i] = (predicted - origin).Unit
+            else
+                args[i] = predicted
+            end
+        elseif t == "CFrame" and Config.SilentAim.ReplaceCFrames then
+            args[i] = CFrame.lookAt(v.Position, predicted)
+        end
+    end
+    return args
+end
+
+local function getPlayerInfo(player)
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    local raceAttr = player:GetAttribute("Race") or "unknown"
+
+    return {
+        Name = player.Name,
+        Health = hum and math.floor(hum.Health) or 0,
+        MaxHealth = hum and math.floor(hum.MaxHealth) or 0,
+        Race = tostring(raceAttr),
+        Equipped = tool and tool.Name or "None",
+    }
+end
+
+local function teleportToTarget(targetPlayer, offset)
+    local myChar = localPlayer.Character
+    local targetChar = targetPlayer and targetPlayer.Character
+    if not isValidCharacter(myChar) or not isValidCharacter(targetChar) then
+        return false
+    end
+    myChar:PivotTo(targetChar:GetPivot() * (offset or CFrame.new(0, 0, -4)))
+    return true
+end
+
+local function installSilentAimHook()
+    if State.HookInstalled or type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+        return false
+    end
+
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if Config.Enabled.SilentAim and (method == "FireServer" or method == "InvokeServer") then
+            if isRemoteAllowed(self) then
+                local target = State.LockedTaiTarget or getBestTarget()
+                State.CurrentTarget = target
+                local predicted = target and predictPosition(target)
+                if predicted then
+                    local args = rewriteSilentArgs({ ... }, predicted)
+                    return oldNamecall(self, table.unpack(args))
+                end
+            end
+        end
+        return oldNamecall(self, ...)
+    end)
+
+    State.HookInstalled = true
+    return true
+end
+
+local function updateTai()
+    if not Config.Enabled.Tai or not camera then
+        State.LockedTaiTarget = nil
+        return
+    end
+
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local locked = State.LockedTaiTarget
+    local validLocked = locked and locked.Parent == Players and isValidCharacter(locked.Character)
+    if validLocked and myRoot then
+        local dist = (locked.Character.HumanoidRootPart.Position - myRoot.Position).Magnitude
+        if dist > Config.Tai.MaxDistance then
+            validLocked = false
+        end
+    end
+
+    if not Config.Tai.StickyTarget or not validLocked then
+        locked = getBestTarget()
+        State.LockedTaiTarget = locked
+    end
+
+    if not locked or not isValidCharacter(locked.Character) then
+        State.LockedTaiTarget = nil
+        return
+    end
+
+    State.CurrentTarget = locked
+    local predicted = predictPosition(locked)
+    if predicted then
+        local desiredCam = CFrame.lookAt(camera.CFrame.Position, predicted)
+        camera.CFrame = camera.CFrame:Lerp(desiredCam, math.clamp(Config.Tai.SnapStrength, 0.05, 1))
+    end
+
+    if Config.Tai.AutoFaceRoot and myRoot then
+        local targetPos = locked.Character.HumanoidRootPart.Position
+        local flatTarget = Vector3.new(targetPos.X, myRoot.Position.Y, targetPos.Z)
+        if (flatTarget - myRoot.Position).Magnitude > 1e-3 then
+            myRoot.CFrame = CFrame.lookAt(myRoot.Position, flatTarget)
+        end
+    end
+end
+
+local function updateCameraLock()
+    if not Config.Enabled.CameraLock or not camera then
+        if not Config.Enabled.Tai then
+            State.CurrentTarget = nil
+        end
+        return
+    end
+
+    local target = State.LockedTaiTarget or getBestTarget()
+    State.CurrentTarget = target
+    if not target then
+        return
+    end
+
+    local predicted = predictPosition(target)
+    if not predicted then
+        return
+    end
+
+    local desired = CFrame.lookAt(camera.CFrame.Position, predicted)
+    camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(Config.Aim.CameraSmoothness, 0.05, 1))
+end
+
+local KeyMap = {
+    Z = Enum.KeyCode.Z,
+    X = Enum.KeyCode.X,
+    C = Enum.KeyCode.C,
+    V = Enum.KeyCode.V,
+}
+
+local function tapKey(keyCode)
+    if not keyCode or not VirtualInputManager then
+        return
+    end
+    VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+    task.wait(0.04)
+    VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+end
+
+local function equipToolByName(toolName)
+    local char = localPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+    if not char or not hum then
+        return nil
+    end
+
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if equipped and equipped.Name == toolName then
+        return equipped
+    end
+
+    if backpack then
+        local tool = backpack:FindFirstChild(toolName)
+        if tool and tool:IsA("Tool") then
+            hum:EquipTool(tool)
+            return tool
+        end
+    end
+    return equipped
+end
+
+local function stepAmiBuddy()
+    if not Config.Enabled.AmiBuddy then
+        return
+    end
+
+    local target = State.LockedTaiTarget or State.CurrentTarget or getBestTarget()
+    if not target or not isValidCharacter(target.Character) then
+        return
+    end
+
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local targetRoot = target.Character:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not targetRoot then
+        return
+    end
+
+    local dist = (targetRoot.Position - myRoot.Position).Magnitude
+    if dist > Config.Buddy.EngageDistance then
+        teleportToTarget(target, Config.Buddy.StickOffset)
+    end
+
+    local tool = Config.Buddy.AutoEquip and equipToolByName(Config.Buddy.ToolName) or localPlayer.Character:FindFirstChildOfClass("Tool")
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+
+    if State.RunningBuddy then
+        return
+    end
+    State.RunningBuddy = true
+    task.spawn(function()
+        for _, keyName in ipairs(Config.Buddy.Skills) do
+            if not Config.Enabled.AmiBuddy then
+                break
+            end
+            tapKey(KeyMap[keyName])
+            task.wait(Config.Buddy.SkillDelay)
+        end
+        State.RunningBuddy = false
+    end)
+end
+
+local function runCombo()
+    if State.RunningCombo then
+        return
+    end
+    State.RunningCombo = true
+    task.spawn(function()
+        for _, keyName in ipairs(Config.Combat.ComboOrder) do
+            if not Config.Enabled.AutoCombo then
+                break
+            end
+            tapKey(KeyMap[keyName])
+            task.wait(Config.Combat.ComboDelay)
+        end
+        State.RunningCombo = false
+    end)
+end
+
+local function tickM1()
+    if not Config.Enabled.AutoM1 then
+        return
+    end
+    local now = os.clock()
+    if now - State.LastM1 < Config.Combat.M1Delay then
+        return
+    end
+    local char = localPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        tool:Activate()
+        State.LastM1 = now
+    end
+end
+
+local function stepAutoBounty()
+    if not Config.Enabled.AutoBounty then
+        return
+    end
+    local target = State.LockedTaiTarget or getBestTarget()
+    if target then
+        teleportToTarget(target)
+        tickM1()
+        runCombo()
+    end
+end
+
+local function getOrCreateLabel(player)
+    if State.Drawings[player] then
+        return State.Drawings[player]
+    end
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then
+        return nil
+    end
+    local ok, label = pcall(function()
+        local t = Drawing.new("Text")
+        t.Size = 14
+        t.Center = true
+        t.Outline = true
+        t.Color = Color3.fromRGB(255, 255, 255)
+        t.Visible = false
+        return t
+    end)
+    if ok then
+        State.Drawings[player] = label
+        return label
+    end
+    return nil
+end
+
+local function getOrCreateTracer(player)
+    if State.Tracers[player] then
+        return State.Tracers[player]
+    end
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then
+        return nil
+    end
+    local ok, line = pcall(function()
+        local l = Drawing.new("Line")
+        l.Thickness = Config.Visuals.TracerThickness
+        l.Color = Config.Visuals.TracerColor
+        l.Visible = false
+        return l
+    end)
+    if ok then
+        State.Tracers[player] = line
+        return line
+    end
+    return nil
+end
+
+local function updateFOVCircle()
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" or not camera then
+        return
+    end
+    if not State.FOVCircle then
+        local ok, circle = pcall(function()
+            local c = Drawing.new("Circle")
+            c.Filled = false
+            c.Visible = false
+            return c
+        end)
+        if ok then
+            State.FOVCircle = circle
+        end
+    end
+    if not State.FOVCircle then
+        return
+    end
+    State.FOVCircle.Visible = Config.Enabled.FOVCircle == true
+    if State.FOVCircle.Visible then
+        State.FOVCircle.Position = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+        State.FOVCircle.Radius = Config.Aim.FOV
+        State.FOVCircle.Color = Config.Visuals.FOVColor
+        State.FOVCircle.Thickness = Config.Visuals.FOVThickness
+        State.FOVCircle.NumSides = Config.Visuals.FOVNumSides
+    end
+end
+
+local function updateTracers()
+    if type(Drawing) ~= "table" or not camera then
+        return
+    end
+
+    for player, line in pairs(State.Tracers) do
+        if player.Parent ~= Players then
+            pcall(function() line:Remove() end)
+            State.Tracers[player] = nil
+        end
+    end
+
+    if not Config.Enabled.Tracers then
+        for _, line in pairs(State.Tracers) do
+            line.Visible = false
+        end
+        return
+    end
+
+    local vp = camera.ViewportSize
+    local origin = (Config.Visuals.TracerOrigin == "Center")
+        and Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+        or Vector2.new(vp.X * 0.5, vp.Y)
+
+    local activeTarget = State.LockedTaiTarget or State.CurrentTarget
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= localPlayer and isValidCharacter(player.Character) then
+            local line = getOrCreateTracer(player)
+            local root = player.Character.HumanoidRootPart
+            if line then
+                local pos, onScreen = camera:WorldToViewportPoint(root.Position)
+                if onScreen and pos.Z > 0 then
+                    line.From = origin
+                    line.To = Vector2.new(pos.X, pos.Y)
+                    line.Thickness = Config.Visuals.TracerThickness
+                    line.Color = (player == activeTarget) and Color3.fromRGB(255, 220, 60) or Config.Visuals.TracerColor
+                    line.Visible = true
+                else
+                    line.Visible = false
+                end
+            end
+        elseif State.Tracers[player] then
+            State.Tracers[player].Visible = false
+        end
+    end
+end
+
+local function updateESP()
+    if type(Drawing) ~= "table" or not camera then
+        return
+    end
+
+    for player, label in pairs(State.Drawings) do
+        if player.Parent ~= Players then
+            pcall(function() label:Remove() end)
+            State.Drawings[player] = nil
+        end
+    end
+
+    if not Config.Enabled.ESP then
+        for _, label in pairs(State.Drawings) do
+            label.Visible = false
+        end
+        return
+    end
+
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= localPlayer then
+            local label = getOrCreateLabel(player)
+            local char = player.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if label and root and myRoot then
+                local pos, onScreen = camera:WorldToViewportPoint(root.Position)
+                if onScreen and pos.Z > 0 then
+                    local info = getPlayerInfo(player)
+                    local dist = math.floor((root.Position - myRoot.Position).Magnitude)
+                    label.Position = Vector2.new(pos.X, pos.Y - 24)
+                    label.Text = string.format("%s [%d/%d] %dm | %s", info.Name, info.Health, info.MaxHealth, dist, info.Equipped)
+                    label.Visible = true
+                else
+                    label.Visible = false
+                end
+            elseif label then
+                label.Visible = false
+            end
+        end
+    end
+end
+
+local function applyFPSBooster()
+    if not Config.Enabled.FPSBooster or State.FPSApplied then
+        return
+    end
+    pcall(function()
+        Lighting.GlobalShadows = false
+        for _, obj in ipairs(Lighting:GetChildren()) do
+            if obj:IsA("PostEffect") then
+                obj.Enabled = false
+            end
+        end
+    end)
+    State.FPSApplied = true
+end
+
+local function cleanup()
+    for _, conn in ipairs(State.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(State.Connections)
+    if State.FOVCircle then
+        pcall(function() State.FOVCircle:Remove() end)
+        State.FOVCircle = nil
+    end
+    for _, label in pairs(State.Drawings) do
+        pcall(function() label:Remove() end)
+    end
+    table.clear(State.Drawings)
+    for _, line in pairs(State.Tracers) do
+        pcall(function() line:Remove() end)
+    end
+    table.clear(State.Tracers)
+    State.LockedTaiTarget = nil
+    getgenv().Regving_Loaded = false
+end
+
+getgenv().Regving_Unload = cleanup
+
+installSilentAimHook()
+
+local renderConn = RunService.RenderStepped:Connect(function()
+    camera = Workspace.CurrentCamera or camera
+    applyFPSBooster()
+    updateTai()
+    updateCameraLock()
+    stepAmiBuddy()
+    tickM1()
+    stepAutoBounty()
+    updateFOVCircle()
+    updateTracers()
+    updateESP()
+end)
+table.insert(State.Connections, renderConn)
+
+local removingConn = Players.PlayerRemoving:Connect(function(player)
+    if State.LockedTaiTarget == player then
+        State.LockedTaiTarget = nil
+    end
+    local label = State.Drawings[player]
+    if label then
+        pcall(function() label:Remove() end)
+        State.Drawings[player] = nil
+    end
+    local line = State.Tracers[player]
+    if line then
+        pcall(function() line:Remove() end)
+        State.Tracers[player] = nil
+    end
+end)
+table.insert(State.Connections, removingConn)
