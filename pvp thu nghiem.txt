@@ -1,0 +1,1140 @@
+-- RegvingPvP_Delta.lua
+if getgenv().Regving_Unload then
+    pcall(getgenv().Regving_Unload)
+end
+if getgenv().Regving_Loaded then
+    return
+end
+getgenv().Regving_Loaded = true
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local Config = {
+    Build = "unverified_current_build",
+    Enabled = {
+        SilentAim = true,
+        CameraLock = false,
+        Tai = false,
+        Prediction = true,
+        WalkOnWater = true,
+        NoAutoFly = true,
+        FlyToTarget = false,
+        AutoSkills = false,
+        AutoHaki = false,
+        AutoKen = false,
+        AutoV4 = false,
+        AutoV3 = false,
+        SpeedBoost = false,
+        JumpBoost = false,
+        AmiBuddy = false,
+        AutoCombo = false,
+        AutoM1 = false,
+        AutoBounty = false,
+        ESP = true,
+        FOVCircle = true,
+        Tracers = true,
+        FPSBooster = false,
+    },
+    Movement = {
+        WalkSpeed = 100, -- chỉnh tối đa 100
+        JumpPower = 100, -- chỉnh tối đa 100
+        FlySpeed = 85,
+        WaterSize = Vector3.new(24, 1, 24),
+    },
+    RaceSkills = {
+        V3Key = Enum.KeyCode.T, -- unverified: xác minh phím V3 trên bản build hiện tại
+        V4Key = Enum.KeyCode.Y, -- unverified: xác minh phím V4 trên bản build hiện tại
+        KenKey = Enum.KeyCode.E, -- fallback khi không có remote
+        AngelHPThreshold = 0.50, -- <= 50% HP
+        CyborgEngageDistance = 60,
+        V3Cooldown = 26,
+        V4Cooldown = 12,
+        HakiCheckInterval = 2.0,
+        KenCheckInterval = 4.0,
+    },
+    Aim = {
+        Priority = "Closest", -- "Closest" | "LowestHP"
+        FOV = 220,
+        PredictionFactor = 0.14, -- chưa hiệu chỉnh trên bản build này
+        CameraSmoothness = 0.25,
+    },
+    Tai = {
+        StickyTarget = true,
+        SnapStrength = 0.35,
+        MaxDistance = 550,
+        AutoFaceRoot = false,
+    },
+    Visuals = {
+        LogoAssetId = "",
+        LogoText = "REG",
+        FOVColor = Color3.fromRGB(255, 215, 0),
+        FOVThickness = 1.6,
+        FOVNumSides = 64,
+        TracerColor = Color3.fromRGB(255, 80, 80),
+        TracerThickness = 1.5,
+        TracerOrigin = "Bottom",
+    },
+    SilentAim = {
+        Mode = "SmartArgs",
+        MaxRange = 650,
+        RemoteFilterMode = "Whitelist",
+        AllowedRemoteNames = {},
+        ReplaceVectors = true,
+        ReplaceCFrames = true,
+    },
+    Buddy = {
+        ToolName = "Buddy Sword", -- unverified
+        AutoEquip = true,
+        EngageDistance = 45,
+        StickOffset = CFrame.new(0, 0, -4.5),
+        SkillDelay = 0.45,
+        Skills = { "Z", "X" },
+    },
+    Combat = {
+        ComboDelay = 0.35,
+        M1Delay = 0.18,
+        SkillDelay = 0.35,
+        ComboOrder = { "Z", "X", "C", "V" },
+    },
+}
+
+local State = {
+    CurrentTarget = nil,
+    LockedTaiTarget = nil,
+    RunningCombo = false,
+    RunningBuddy = false,
+    RunningSkills = false,
+    LastM1 = 0,
+    LastHaki = 0,
+    LastKen = 0,
+    LastV3 = -999,
+    LastV4 = -999,
+    FPSApplied = false,
+    HookInstalled = false,
+    WaterPart = nil,
+    FOVCircle = nil,
+    Drawings = {},
+    Tracers = {},
+    Connections = {},
+    ToggleUpdaters = {},
+    Gui = nil,
+}
+
+local localPlayer = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+local function resolveGuiParent()
+    local candidates = {}
+    if type(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and typeof(h) == "Instance" then
+            table.insert(candidates, h)
+        end
+    end
+    local pg = localPlayer and localPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        table.insert(candidates, pg)
+    end
+    local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+    if okCore and coreGui then
+        table.insert(candidates, coreGui)
+    end
+    for _, container in ipairs(candidates) do
+        local probe = Instance.new("ScreenGui")
+        probe.Name = "Regving_Probe"
+        probe.Enabled = true
+        probe.DisplayOrder = 999999
+        probe.ResetOnSpawn = false
+        local ok = pcall(function() probe.Parent = container end)
+        if ok and probe.Parent == container then
+            probe:Destroy()
+            return container
+        end
+        pcall(function() probe:Destroy() end)
+    end
+    return localPlayer:WaitForChild("PlayerGui")
+end
+
+local function getFaction(player)
+    local team = player and player.Team
+    if team then
+        local name = string.lower(team.Name)
+        if string.find(name, "marine", 1, true) or string.find(name, "navy", 1, true) or string.find(name, "hai quan", 1, true) then
+            return "Marines"
+        end
+        if string.find(name, "pirate", 1, true) then
+            return "Pirates"
+        end
+        return team.Name
+    end
+    local attr = player and player:GetAttribute("Team")
+    return attr and tostring(attr) or nil
+end
+
+local function isAllyOrSameMarine(player)
+    if not player or player == localPlayer then
+        return true
+    end
+    if localPlayer.Team and player.Team and localPlayer.Team == player.Team then
+        return true
+    end
+    local myFaction = getFaction(localPlayer)
+    local theirFaction = getFaction(player)
+    if myFaction and theirFaction and myFaction == theirFaction then
+        return true
+    end
+    return false
+end
+
+local function isValidCharacter(character)
+    if not character then
+        return false
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not root or not root.Parent then
+        return false
+    end
+    return humanoid.Health > 0
+end
+
+local function getRaceName()
+    local race = localPlayer:GetAttribute("Race")
+    if race then
+        return string.lower(tostring(race))
+    end
+    local data = localPlayer:FindFirstChild("Data")
+    local raceVal = data and data:FindFirstChild("Race")
+    return raceVal and string.lower(tostring(raceVal.Value)) or "unknown"
+end
+
+local function isV4Ready()
+    local char = localPlayer.Character
+    if char and (char:GetAttribute("Awakening") == true or char:GetAttribute("V4Ready") == true) then
+        return true
+    end
+    local energy = localPlayer:GetAttribute("RaceEnergy") or localPlayer:GetAttribute("V4Meter")
+    if type(energy) == "number" and energy >= 100 then
+        return true
+    end
+    return (os.clock() - State.LastV4) >= Config.RaceSkills.V4Cooldown
+end
+
+local function tapKey(keyCode)
+    if not keyCode or not VirtualInputManager then
+        return
+    end
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+        task.wait(0.04)
+        VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+    end)
+end
+
+local function getBestTarget()
+    if not camera then
+        return nil
+    end
+
+    local bestPlayer = nil
+    local bestScore = math.huge
+    local center = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isAllyOrSameMarine(player) then
+            continue
+        end
+        if isValidCharacter(player.Character) then
+            local char = player.Character
+            local root = char.HumanoidRootPart
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            if myRoot and (root.Position - myRoot.Position).Magnitude > Config.SilentAim.MaxRange then
+                continue
+            end
+
+            local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
+            if onScreen and screenPos.Z > 0 then
+                local dist2D = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                if dist2D <= Config.Aim.FOV then
+                    local score = (Config.Aim.Priority == "LowestHP") and humanoid.Health or dist2D
+                    if score < bestScore then
+                        bestScore = score
+                        bestPlayer = player
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPlayer
+end
+
+local function predictPosition(targetPlayer)
+    local char = targetPlayer and targetPlayer.Character
+    if not isValidCharacter(char) then
+        return nil
+    end
+    local root = char.HumanoidRootPart
+    local pos = root.Position
+    if not Config.Enabled.Prediction then
+        return pos
+    end
+    local vel = root.AssemblyLinearVelocity
+    if vel.Magnitude > 500 then
+        return pos
+    end
+    return pos + (vel * Config.Aim.PredictionFactor)
+end
+
+local function isRemoteAllowed(remoteObj)
+    if Config.SilentAim.RemoteFilterMode == "All" then
+        return true
+    end
+    return Config.SilentAim.AllowedRemoteNames[tostring(remoteObj)] == true
+end
+
+local function rewriteSilentArgs(args, predicted)
+    local origin = (camera and camera.CFrame.Position) or predicted
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if myRoot then
+        origin = myRoot.Position
+    end
+    for i, v in ipairs(args) do
+        local t = typeof(v)
+        if t == "Vector3" and Config.SilentAim.ReplaceVectors then
+            if Config.SilentAim.Mode == "OriginToTarget" and v.Magnitude <= 1.5 then
+                args[i] = (predicted - origin).Unit
+            else
+                args[i] = predicted
+            end
+        elseif t == "CFrame" and Config.SilentAim.ReplaceCFrames then
+            args[i] = CFrame.lookAt(v.Position, predicted)
+        end
+    end
+    return args
+end
+
+local function installSilentAimHook()
+    if State.HookInstalled or type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+        return false
+    end
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if Config.Enabled.SilentAim and (method == "FireServer" or method == "InvokeServer") then
+            if isRemoteAllowed(self) then
+                local target = getBestTarget()
+                State.CurrentTarget = target
+                local predicted = target and predictPosition(target)
+                if predicted then
+                    local args = rewriteSilentArgs({ ... }, predicted)
+                    return oldNamecall(self, table.unpack(args))
+                end
+            end
+        end
+        return oldNamecall(self, ...)
+    end)
+    State.HookInstalled = true
+    return true
+end
+
+local function updateWalkOnWater()
+    local myChar = localPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not Config.Enabled.WalkOnWater or not myRoot then
+        if State.WaterPart then
+            State.WaterPart.Transparency = 1
+            State.WaterPart.CanCollide = false
+        end
+        return
+    end
+
+    if not State.WaterPart or not State.WaterPart.Parent then
+        local p = Instance.new("Part")
+        p.Name = "Regving_WaterWalk"
+        p.Anchored = true
+        p.CanCollide = true
+        p.Transparency = 1
+        p.Size = Config.Movement.WaterSize
+        p.Parent = Workspace
+        State.WaterPart = p
+    end
+
+    State.WaterPart.CanCollide = true
+    State.WaterPart.Position = Vector3.new(myRoot.Position.X, -0.5, myRoot.Position.Z)
+end
+
+local function applySpeedAndJump()
+    local char = localPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        return
+    end
+    if Config.Enabled.SpeedBoost then
+        hum.WalkSpeed = math.clamp(Config.Movement.WalkSpeed, 16, 100)
+    end
+    if Config.Enabled.JumpBoost then
+        hum.UseJumpPower = true
+        hum.JumpPower = math.clamp(Config.Movement.JumpPower, 50, 100)
+    end
+end
+
+local function teleportToTarget(targetPlayer, offset)
+    if isAllyOrSameMarine(targetPlayer) then
+        return false
+    end
+    local myChar = localPlayer.Character
+    local targetChar = targetPlayer and targetPlayer.Character
+    if not isValidCharacter(myChar) or not isValidCharacter(targetChar) then
+        return false
+    end
+    myChar:PivotTo(targetChar:GetPivot() * (offset or CFrame.new(0, 0, -4)))
+    return true
+end
+
+local function stepFlyToTarget()
+    if Config.Enabled.NoAutoFly or not Config.Enabled.FlyToTarget then
+        return
+    end
+    local target = State.LockedTaiTarget or State.CurrentTarget or getBestTarget()
+    if not target or isAllyOrSameMarine(target) or not isValidCharacter(target.Character) then
+        return
+    end
+    local myChar = localPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local targetRoot = target.Character.HumanoidRootPart
+    if not myRoot or not targetRoot then
+        return
+    end
+
+    local goal = targetRoot.Position + Vector3.new(0, 2, -4)
+    local delta = goal - myRoot.Position
+    if delta.Magnitude > 5 then
+        local step = math.min(delta.Magnitude, Config.Movement.FlySpeed * RunService.RenderStepped:Wait())
+        myChar:PivotTo(CFrame.lookAt(myRoot.Position + delta.Unit * step, targetRoot.Position))
+    end
+end
+
+local function updateTai()
+    if not Config.Enabled.Tai or not camera then
+        State.LockedTaiTarget = nil
+        return
+    end
+
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local locked = State.LockedTaiTarget
+    local validLocked = locked
+        and locked.Parent == Players
+        and not isAllyOrSameMarine(locked)
+        and isValidCharacter(locked.Character)
+
+    if validLocked and myRoot then
+        local dist = (locked.Character.HumanoidRootPart.Position - myRoot.Position).Magnitude
+        if dist > Config.Tai.MaxDistance then
+            validLocked = false
+        end
+    end
+
+    if not Config.Tai.StickyTarget or not validLocked then
+        locked = getBestTarget()
+        State.LockedTaiTarget = locked
+    end
+
+    if not locked or isAllyOrSameMarine(locked) or not isValidCharacter(locked.Character) then
+        State.LockedTaiTarget = nil
+        return
+    end
+
+    State.CurrentTarget = locked
+    local predicted = predictPosition(locked)
+    if predicted then
+        local desiredCam = CFrame.lookAt(camera.CFrame.Position, predicted)
+        camera.CFrame = camera.CFrame:Lerp(desiredCam, math.clamp(Config.Tai.SnapStrength, 0.05, 1))
+    end
+end
+
+local function updateCameraLock()
+    if not Config.Enabled.CameraLock or not camera then
+        if not Config.Enabled.Tai then
+            State.CurrentTarget = nil
+        end
+        return
+    end
+    local target = State.LockedTaiTarget or getBestTarget()
+    State.CurrentTarget = target
+    if not target or isAllyOrSameMarine(target) then
+        return
+    end
+    local predicted = predictPosition(target)
+    if not predicted then
+        return
+    end
+    local desired = CFrame.lookAt(camera.CFrame.Position, predicted)
+    camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(Config.Aim.CameraSmoothness, 0.05, 1))
+end
+
+local function stepAutoHakiAndKen()
+    local now = os.clock()
+    local char = localPlayer.Character
+    if not char then
+        return
+    end
+
+    if Config.Enabled.AutoHaki and (now - State.LastHaki) >= Config.RaceSkills.HakiCheckInterval then
+        State.LastHaki = now
+        if not char:FindFirstChild("HasBuso") then
+            local remotes = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+            local commF = remotes and remotes:FindFirstChild("CommF_")
+            if commF and commF:IsA("RemoteFunction") then
+                pcall(function() commF:InvokeServer("Buso") end)
+            end
+        end
+    end
+
+    if Config.Enabled.AutoKen and (now - State.LastKen) >= Config.RaceSkills.KenCheckInterval then
+        State.LastKen = now
+        if localPlayer:GetAttribute("KenActive") ~= true then
+            tapKey(Config.RaceSkills.KenKey)
+        end
+    end
+end
+
+local function stepRaceV3V4()
+    local char = localPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+    if not char or not hum or hum.Health <= 0 then
+        return
+    end
+
+    local now = os.clock()
+    if Config.Enabled.AutoV4 and isV4Ready() and (now - State.LastV4) >= Config.RaceSkills.V4Cooldown then
+        State.LastV4 = now
+        tapKey(Config.RaceSkills.V4Key)
+    end
+
+    if not Config.Enabled.AutoV3 or (now - State.LastV3) < Config.RaceSkills.V3Cooldown then
+        return
+    end
+
+    local race = getRaceName()
+    local shouldTrigger = false
+    if string.find(race, "cyborg", 1, true) or string.find(race, "robot", 1, true) or string.find(race, "nguoi may", 1, true) then
+        local target = State.LockedTaiTarget or State.CurrentTarget or getBestTarget()
+        local tRoot = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+        if myRoot and tRoot and (tRoot.Position - myRoot.Position).Magnitude <= Config.RaceSkills.CyborgEngageDistance then
+            shouldTrigger = true
+        end
+    elseif string.find(race, "angel", 1, true) or string.find(race, "sky", 1, true) or string.find(race, "thien than", 1, true) then
+        if (hum.Health / math.max(hum.MaxHealth, 1)) <= Config.RaceSkills.AngelHPThreshold then
+            shouldTrigger = true
+        end
+    else
+        shouldTrigger = true
+    end
+
+    if shouldTrigger then
+        State.LastV3 = now
+        tapKey(Config.RaceSkills.V3Key)
+    end
+end
+
+local KeyMap = {
+    Z = Enum.KeyCode.Z,
+    X = Enum.KeyCode.X,
+    C = Enum.KeyCode.C,
+    V = Enum.KeyCode.V,
+}
+
+local function stepAutoSkills()
+    if not Config.Enabled.AutoSkills or State.RunningSkills then
+        return
+    end
+    State.RunningSkills = true
+    task.spawn(function()
+        for _, k in ipairs(Config.Combat.ComboOrder) do
+            if not Config.Enabled.AutoSkills then
+                break
+            end
+            tapKey(KeyMap[k])
+            task.wait(Config.Combat.SkillDelay)
+        end
+        State.RunningSkills = false
+    end)
+end
+
+local function equipToolByName(toolName)
+    local char = localPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+    if not char or not hum then
+        return nil
+    end
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if equipped and equipped.Name == toolName then
+        return equipped
+    end
+    if backpack then
+        local tool = backpack:FindFirstChild(toolName)
+        if tool and tool:IsA("Tool") then
+            hum:EquipTool(tool)
+            return tool
+        end
+    end
+    return equipped
+end
+
+local function stepAmiBuddy()
+    if not Config.Enabled.AmiBuddy then
+        return
+    end
+    local target = State.LockedTaiTarget or State.CurrentTarget or getBestTarget()
+    if not target or isAllyOrSameMarine(target) or not isValidCharacter(target.Character) then
+        return
+    end
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local targetRoot = target.Character:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not targetRoot then
+        return
+    end
+    if not Config.Enabled.NoAutoFly and (targetRoot.Position - myRoot.Position).Magnitude > Config.Buddy.EngageDistance then
+        teleportToTarget(target, Config.Buddy.StickOffset)
+    end
+    local tool = Config.Buddy.AutoEquip and equipToolByName(Config.Buddy.ToolName) or localPlayer.Character:FindFirstChildOfClass("Tool")
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+    if State.RunningBuddy then
+        return
+    end
+    State.RunningBuddy = true
+    task.spawn(function()
+        for _, keyName in ipairs(Config.Buddy.Skills) do
+            if not Config.Enabled.AmiBuddy then
+                break
+            end
+            tapKey(KeyMap[keyName])
+            task.wait(Config.Buddy.SkillDelay)
+        end
+        State.RunningBuddy = false
+    end)
+end
+
+local function runCombo()
+    if State.RunningCombo then
+        return
+    end
+    State.RunningCombo = true
+    task.spawn(function()
+        for _, keyName in ipairs(Config.Combat.ComboOrder) do
+            if not Config.Enabled.AutoCombo then
+                break
+            end
+            tapKey(KeyMap[keyName])
+            task.wait(Config.Combat.ComboDelay)
+        end
+        State.RunningCombo = false
+    end)
+end
+
+local function tickM1()
+    if not Config.Enabled.AutoM1 then
+        return
+    end
+    local now = os.clock()
+    if now - State.LastM1 < Config.Combat.M1Delay then
+        return
+    end
+    local char = localPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        tool:Activate()
+        State.LastM1 = now
+    end
+end
+
+local function stepAutoBounty()
+    if not Config.Enabled.AutoBounty then
+        return
+    end
+    local target = State.LockedTaiTarget or getBestTarget()
+    if target and not isAllyOrSameMarine(target) then
+        if not Config.Enabled.NoAutoFly then
+            teleportToTarget(target)
+        end
+        tickM1()
+        runCombo()
+    end
+end
+
+local function getPlayerInfo(player)
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    local raceAttr = player:GetAttribute("Race") or "unknown"
+    return {
+        Name = player.Name,
+        Health = hum and math.floor(hum.Health) or 0,
+        MaxHealth = hum and math.floor(hum.MaxHealth) or 0,
+        Race = tostring(raceAttr),
+        Equipped = tool and tool.Name or "None",
+    }
+end
+
+local function getOrCreateLabel(player)
+    if State.Drawings[player] then
+        return State.Drawings[player]
+    end
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then
+        return nil
+    end
+    local ok, label = pcall(function()
+        local t = Drawing.new("Text")
+        t.Size = 14
+        t.Center = true
+        t.Outline = true
+        t.Color = Color3.fromRGB(255, 255, 255)
+        t.Visible = false
+        return t
+    end)
+    return ok and label or nil
+end
+
+local function getOrCreateTracer(player)
+    if State.Tracers[player] then
+        return State.Tracers[player]
+    end
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then
+        return nil
+    end
+    local ok, line = pcall(function()
+        local l = Drawing.new("Line")
+        l.Thickness = Config.Visuals.TracerThickness
+        l.Color = Config.Visuals.TracerColor
+        l.Visible = false
+        return l
+    end)
+    return ok and line or nil
+end
+
+local function updateFOVCircle()
+    if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" or not camera then
+        return
+    end
+    if not State.FOVCircle then
+        local ok, circle = pcall(function()
+            local c = Drawing.new("Circle")
+            c.Filled = false
+            c.Visible = false
+            return c
+        end)
+        if ok then State.FOVCircle = circle end
+    end
+    if not State.FOVCircle then return end
+    State.FOVCircle.Visible = Config.Enabled.FOVCircle == true
+    if State.FOVCircle.Visible then
+        State.FOVCircle.Position = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+        State.FOVCircle.Radius = Config.Aim.FOV
+        State.FOVCircle.Color = Config.Visuals.FOVColor
+        State.FOVCircle.Thickness = Config.Visuals.FOVThickness
+        State.FOVCircle.NumSides = Config.Visuals.FOVNumSides
+    end
+end
+
+local function updateTracers()
+    if type(Drawing) ~= "table" or not camera then return end
+    for player, line in pairs(State.Tracers) do
+        if player.Parent ~= Players or isAllyOrSameMarine(player) then
+            pcall(function() line:Remove() end)
+            State.Tracers[player] = nil
+        end
+    end
+    if not Config.Enabled.Tracers then
+        for _, line in pairs(State.Tracers) do line.Visible = false end
+        return
+    end
+    local vp = camera.ViewportSize
+    local origin = (Config.Visuals.TracerOrigin == "Center") and Vector2.new(vp.X * 0.5, vp.Y * 0.5) or Vector2.new(vp.X * 0.5, vp.Y)
+    local activeTarget = State.LockedTaiTarget or State.CurrentTarget
+    for _, player in ipairs(Players:GetPlayers()) do
+        if not isAllyOrSameMarine(player) and isValidCharacter(player.Character) then
+            local line = State.Tracers[player] or getOrCreateTracer(player)
+            State.Tracers[player] = line
+            local root = player.Character.HumanoidRootPart
+            if line then
+                local pos, onScreen = camera:WorldToViewportPoint(root.Position)
+                if onScreen and pos.Z > 0 then
+                    line.From = origin
+                    line.To = Vector2.new(pos.X, pos.Y)
+                    line.Color = (player == activeTarget) and Color3.fromRGB(255, 220, 60) or Config.Visuals.TracerColor
+                    line.Visible = true
+                else
+                    line.Visible = false
+                end
+            end
+        elseif State.Tracers[player] then
+            State.Tracers[player].Visible = false
+        end
+    end
+end
+
+local function updateESP()
+    if type(Drawing) ~= "table" or not camera then return end
+    for player, label in pairs(State.Drawings) do
+        if player.Parent ~= Players or isAllyOrSameMarine(player) then
+            pcall(function() label:Remove() end)
+            State.Drawings[player] = nil
+        end
+    end
+    if not Config.Enabled.ESP then
+        for _, label in pairs(State.Drawings) do label.Visible = false end
+        return
+    end
+    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+    for _, player in ipairs(Players:GetPlayers()) do
+        if not isAllyOrSameMarine(player) then
+            local label = State.Drawings[player] or getOrCreateLabel(player)
+            State.Drawings[player] = label
+            local char = player.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if label and root and myRoot then
+                local pos, onScreen = camera:WorldToViewportPoint(root.Position)
+                if onScreen and pos.Z > 0 then
+                    local info = getPlayerInfo(player)
+                    local dist = math.floor((root.Position - myRoot.Position).Magnitude)
+                    label.Position = Vector2.new(pos.X, pos.Y - 24)
+                    label.Text = string.format("%s [%d/%d] %dm | %s", info.Name, info.Health, info.MaxHealth, dist, info.Equipped)
+                    label.Visible = true
+                else
+                    label.Visible = false
+                end
+            elseif label then
+                label.Visible = false
+            end
+        end
+    end
+end
+
+local function applyFPSBooster()
+    if not Config.Enabled.FPSBooster or State.FPSApplied then return end
+    pcall(function()
+        Lighting.GlobalShadows = false
+        for _, obj in ipairs(Lighting:GetChildren()) do
+            if obj:IsA("PostEffect") then obj.Enabled = false end
+        end
+    end)
+    State.FPSApplied = true
+end
+
+local function buildBananaMenu()
+    local parentGui = resolveGuiParent()
+    local old = parentGui:FindFirstChild("Regving_Banana_GUI")
+    if old then old:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "Regving_Banana_GUI"
+    gui.Enabled = true
+    gui.DisplayOrder = 999999
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parentGui
+    State.Gui = gui
+
+    local main = Instance.new("Frame")
+    main.Size = UDim2.fromOffset(360, 420)
+    main.Position = UDim2.fromOffset(24, 70)
+    main.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+    local stroke = Instance.new("UIStroke", main)
+    stroke.Color = Color3.fromRGB(255, 215, 0)
+    stroke.Thickness = 1.2
+
+    local header = Instance.new("Frame", main)
+    header.Size = UDim2.new(1, 0, 0, 42)
+    header.BackgroundColor3 = Color3.fromRGB(28, 26, 16)
+    header.BorderSizePixel = 0
+    Instance.new("UICorner", header).CornerRadius = UDim.new(0, 8)
+
+    local badge = Instance.new("Frame", header)
+    badge.Size = UDim2.fromOffset(32, 32)
+    badge.Position = UDim2.fromOffset(8, 5)
+    badge.BackgroundColor3 = Color3.fromRGB(235, 185, 20)
+    badge.BorderSizePixel = 0
+    Instance.new("UICorner", badge).CornerRadius = UDim.new(0, 7)
+    local badgeLbl = Instance.new("TextLabel", badge)
+    badgeLbl.Size = UDim2.fromScale(1, 1)
+    badgeLbl.BackgroundTransparency = 1
+    badgeLbl.Text = Config.Visuals.LogoText
+    badgeLbl.TextColor3 = Color3.fromRGB(18, 18, 22)
+    badgeLbl.Font = Enum.Font.GothamBlack
+    badgeLbl.TextSize = 11
+
+    local title = Instance.new("TextLabel", header)
+    title.Size = UDim2.new(1, -130, 1, 0)
+    title.Position = UDim2.fromOffset(48, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "REGVING  |  BANANA PVP"
+    title.TextColor3 = Color3.fromRGB(255, 225, 65)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+
+    local minBtn = Instance.new("TextButton", header)
+    minBtn.Size = UDim2.fromOffset(34, 24)
+    minBtn.Position = UDim2.new(1, -76, 0.5, -12)
+    minBtn.BackgroundColor3 = Color3.fromRGB(50, 48, 36)
+    minBtn.Text = "-"
+    minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    minBtn.Font = Enum.Font.GothamBold
+
+    local closeBtn = Instance.new("TextButton", header)
+    closeBtn.Size = UDim2.fromOffset(34, 24)
+    closeBtn.Position = UDim2.new(1, -38, 0.5, -12)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(120, 35, 35)
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.Font = Enum.Font.GothamBold
+
+    local list = Instance.new("ScrollingFrame", main)
+    list.Size = UDim2.new(1, -16, 1, -54)
+    list.Position = UDim2.fromOffset(8, 48)
+    list.BackgroundTransparency = 1
+    list.ScrollBarThickness = 4
+    list.CanvasSize = UDim2.new(0, 0, 0, 0)
+    local layout = Instance.new("UIListLayout", list)
+    layout.Padding = UDim.new(0, 6)
+    layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        list.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 8)
+    end)
+
+    local function addSection(name)
+        local s = Instance.new("TextLabel", list)
+        s.Size = UDim2.new(1, -6, 0, 20)
+        s.BackgroundTransparency = 1
+        s.Text = "-- " .. name .. " --"
+        s.TextColor3 = Color3.fromRGB(255, 210, 50)
+        s.Font = Enum.Font.GothamBold
+        s.TextSize = 11
+        s.TextXAlignment = Enum.TextXAlignment.Left
+    end
+
+    local function addToggle(labelText, key)
+        local row = Instance.new("Frame", list)
+        row.Size = UDim2.new(1, -6, 0, 30)
+        row.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+        row.BorderSizePixel = 0
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+        local lbl = Instance.new("TextLabel", row)
+        lbl.Size = UDim2.new(1, -86, 1, 0)
+        lbl.Position = UDim2.fromOffset(10, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = labelText
+        lbl.TextColor3 = Color3.fromRGB(240, 240, 245)
+        lbl.Font = Enum.Font.GothamMedium
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+        local btn = Instance.new("TextButton", row)
+        btn.Size = UDim2.fromOffset(66, 22)
+        btn.Position = UDim2.new(1, -74, 0.5, -11)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        btn.BorderSizePixel = 0
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+
+        local function refresh()
+            local on = Config.Enabled[key] == true
+            btn.Text = on and "ON" or "OFF"
+            btn.BackgroundColor3 = on and Color3.fromRGB(220, 175, 15) or Color3.fromRGB(62, 62, 72)
+            btn.TextColor3 = on and Color3.fromRGB(18, 18, 20) or Color3.fromRGB(215, 215, 220)
+        end
+
+        btn.MouseButton1Click:Connect(function()
+            Config.Enabled[key] = not Config.Enabled[key]
+            if key == "NoAutoFly" and Config.Enabled.NoAutoFly then
+                Config.Enabled.FlyToTarget = false
+            elseif key == "FlyToTarget" and Config.Enabled.FlyToTarget then
+                Config.Enabled.NoAutoFly = false
+            elseif key == "Tai" and not Config.Enabled.Tai then
+                State.LockedTaiTarget = nil
+            end
+            for _, fn in ipairs(State.ToggleUpdaters) do fn() end
+        end)
+        table.insert(State.ToggleUpdaters, refresh)
+        refresh()
+    end
+
+    local function addSlider100(labelText, getVal, setVal)
+        local row = Instance.new("Frame", list)
+        row.Size = UDim2.new(1, -6, 0, 34)
+        row.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+        row.BorderSizePixel = 0
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+        local lbl = Instance.new("TextLabel", row)
+        lbl.Size = UDim2.new(0.55, -8, 1, 0)
+        lbl.Position = UDim2.fromOffset(10, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = string.format("%s: %d", labelText, getVal())
+        lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
+        lbl.Font = Enum.Font.GothamMedium
+        lbl.TextSize = 11
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+        local minusBtn = Instance.new("TextButton", row)
+        minusBtn.Size = UDim2.fromOffset(32, 22)
+        minusBtn.Position = UDim2.new(1, -112, 0.5, -11)
+        minusBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+        minusBtn.Text = "-10"
+        minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        minusBtn.Font = Enum.Font.GothamBold
+        minusBtn.TextSize = 10
+
+        local plusBtn = Instance.new("TextButton", row)
+        plusBtn.Size = UDim2.fromOffset(32, 22)
+        plusBtn.Position = UDim2.new(1, -74, 0.5, -11)
+        plusBtn.BackgroundColor3 = Color3.fromRGB(220, 175, 15)
+        plusBtn.Text = "+10"
+        plusBtn.TextColor3 = Color3.fromRGB(18, 18, 20)
+        plusBtn.Font = Enum.Font.GothamBold
+        plusBtn.TextSize = 10
+
+        local maxBtn = Instance.new("TextButton", row)
+        maxBtn.Size = UDim2.fromOffset(34, 22)
+        maxBtn.Position = UDim2.new(1, -38, 0.5, -11)
+        maxBtn.BackgroundColor3 = Color3.fromRGB(90, 75, 20)
+        maxBtn.Text = "100"
+        maxBtn.TextColor3 = Color3.fromRGB(255, 230, 120)
+        maxBtn.Font = Enum.Font.GothamBold
+        maxBtn.TextSize = 10
+
+        local function sync()
+            lbl.Text = string.format("%s: %d", labelText, getVal())
+        end
+        minusBtn.MouseButton1Click:Connect(function() setVal(math.clamp(getVal() - 10, 16, 100)); sync() end)
+        plusBtn.MouseButton1Click:Connect(function() setVal(math.clamp(getVal() + 10, 16, 100)); sync() end)
+        maxBtn.MouseButton1Click:Connect(function() setVal(100); sync() end)
+    end
+
+    addSection("DI CHUYEN & CAM")
+    addToggle("Dung tren nuoc (Walk on Water)", "WalkOnWater")
+    addToggle("Khong tu bay (No Auto-Fly)", "NoAutoFly")
+    addToggle("Bay den muc tieu (Fly to Target)", "FlyToTarget")
+    addToggle("Cam Lock (Khoa goc nhin)", "CameraLock")
+    addToggle("Tai Lock (Bam muc tieu)", "Tai")
+    addToggle("Chay nhanh (Speed Boost)", "SpeedBoost")
+    addSlider100("Toc do chay (max 100)", function() return Config.Movement.WalkSpeed end, function(v) Config.Movement.WalkSpeed = v end)
+    addToggle("Nhay cao (Jump Boost)", "JumpBoost")
+    addSlider100("Do cao nhay (max 100)", function() return Config.Movement.JumpPower end, function(v) Config.Movement.JumpPower = v end)
+
+    addSection("CHIEN DAU & TOC")
+    addToggle("Silent Aim", "SilentAim")
+    addToggle("Prediction", "Prediction")
+    addToggle("Tu dung chieu (Auto Skills)", "AutoSkills")
+    addToggle("Tu boc Haki (Buso)", "AutoHaki")
+    addToggle("Mo Haki quan sat (Ken)", "AutoKen")
+    addToggle("Tu bat V3 (Cyborg/Angel/Khac)", "AutoV3")
+    addToggle("Tu bat V4 (Du no)", "AutoV4")
+    addToggle("Ami Buddy", "AmiBuddy")
+    addToggle("Auto Combo", "AutoCombo")
+    addToggle("Auto M1", "AutoM1")
+    addToggle("Auto Bounty", "AutoBounty")
+
+    addSection("HIEN THI (ENEMY ONLY)")
+    addToggle("ESP", "ESP")
+    addToggle("FOV Circle", "FOVCircle")
+    addToggle("Tracers", "Tracers")
+    addToggle("FPS Booster", "FPSBooster")
+
+    local collapsed = false
+    minBtn.MouseButton1Click:Connect(function()
+        collapsed = not collapsed
+        list.Visible = not collapsed
+        main.Size = collapsed and UDim2.fromOffset(360, 42) or UDim2.fromOffset(360, 420)
+        minBtn.Text = collapsed and "+" or "-"
+    end)
+    closeBtn.MouseButton1Click:Connect(function()
+        if getgenv().Regving_Unload then getgenv().Regving_Unload() end
+    end)
+
+    local dragging = false
+    local dragInput, dragStart, startPos
+    header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = input.Position; startPos = main.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    header.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    table.insert(State.Connections, UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.fromOffset(startPos.X.Offset + delta.X, startPos.Y.Offset + delta.Y)
+        end
+    end))
+end
+
+local function cleanup()
+    for _, conn in ipairs(State.Connections) do pcall(function() conn:Disconnect() end) end
+    table.clear(State.Connections)
+    if State.WaterPart then pcall(function() State.WaterPart:Destroy() end); State.WaterPart = nil end
+    if State.FOVCircle then pcall(function() State.FOVCircle:Remove() end); State.FOVCircle = nil end
+    for _, label in pairs(State.Drawings) do pcall(function() label:Remove() end) end
+    table.clear(State.Drawings)
+    for _, line in pairs(State.Tracers) do pcall(function() line:Remove() end) end
+    table.clear(State.Tracers)
+    if State.Gui then pcall(function() State.Gui:Destroy() end); State.Gui = nil end
+    State.LockedTaiTarget = nil
+    getgenv().Regving_Loaded = false
+end
+
+getgenv().Regving_Unload = cleanup
+
+installSilentAimHook()
+local guiOk, guiErr = pcall(buildBananaMenu)
+if not guiOk then warn("[Regving] GUI build failed: " .. tostring(guiErr)) end
+
+local renderConn = RunService.RenderStepped:Connect(function()
+    camera = Workspace.CurrentCamera or camera
+    applyFPSBooster()
+    updateWalkOnWater()
+    applySpeedAndJump()
+    updateTai()
+    updateCameraLock()
+    stepFlyToTarget()
+    stepAutoHakiAndKen()
+    stepRaceV3V4()
+    stepAutoSkills()
+    stepAmiBuddy()
+    tickM1()
+    stepAutoBounty()
+    updateFOVCircle()
+    updateTracers()
+    updateESP()
+end)
+table.insert(State.Connections, renderConn)
+
+local removingConn = Players.PlayerRemoving:Connect(function(player)
+    if State.LockedTaiTarget == player then State.LockedTaiTarget = nil end
+    local label = State.Drawings[player]
+    if label then pcall(function() label:Remove() end); State.Drawings[player] = nil end
+    local line = State.Tracers[player]
+    if line then pcall(function() line:Remove() end); State.Tracers[player] = nil end
+end)
+table.insert(State.Connections, removingConn)
